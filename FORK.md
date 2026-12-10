@@ -29,7 +29,7 @@ Testado num **G7 Pro Shadow Ember**: controle com firmware **2.55**, dongle com 
 ## Ajustes do sistema para o firmware 2.55 (opcionais)
 
 No firmware 2.55 o Linux precisa de três ajustes: um parâmetro do kernel, uma regra que tira
-o `xpad` **só** das interfaces Xbox da GameSir e um script do udev que coloca o controle no
+o `xpad` **só** das interfaces GIP (`ff/47`) da GameSir e um script do udev que coloca o controle no
 modo de jogo. Os pacotes instalam esses arquivos **desativados**, porque mudam o comportamento
 de outros controles GameSir. Para ativar, veja
 [`packaging/extras/g7pro-fw255/README.md`](packaging/extras/g7pro-fw255/README.md).

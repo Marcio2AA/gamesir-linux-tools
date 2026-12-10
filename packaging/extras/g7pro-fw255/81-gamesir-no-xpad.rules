@@ -1,6 +1,7 @@
-# Keep xpad off GameSir's Xbox (vendor-class) interfaces ONLY. 80-drivers.rules
+# Keep xpad off GameSir's Xbox One / GIP interfaces (ff/47) ONLY. The Xbox 360
+# mode (ff/5d) is a game mode and keeps using xpad. 80-drivers.rules
 # queues `kmod load` for every interface with a MODALIAS; this file runs after
-# it and REPLACES (RUN=, not +=) that action for 3537's vendor-class
+# it and REPLACES (RUN=, not +=) that action for 3537's GIP
 # interfaces, so no module is loaded because of them. Other Xbox controllers
 # still load xpad. (Setting ENV{MODALIAS}="" is rejected by udev.)
 #
@@ -12,4 +13,4 @@
 # WARNING: other GameSir pads that rely on xpad to PLAY (e.g. a G7 SE in its
 # Xbox mode) lose their driver with this rule. Install 71-gamesir-g7-game-mode
 # together with it.
-ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_interface", ATTRS{idVendor}=="3537", ATTR{bInterfaceClass}=="ff", RUN="/bin/true"
+ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_interface", ATTRS{idVendor}=="3537", ATTR{bInterfaceClass}=="ff", ATTR{bInterfaceSubClass}=="47", RUN="/bin/true"

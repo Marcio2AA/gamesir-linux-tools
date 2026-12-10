@@ -52,9 +52,23 @@ def load_libusb():
 def main():
     if len(sys.argv) != 2:
         sys.exit('usage: g7-game-mode /sys/bus/usb/devices/<port>')
+    sysdir = sys.argv[1]
+    # Only the GIP identity (interface 0 = ff/47) is the configuration one; the
+    # Xbox 360 mode (ff/5d) is a game mode that xpad drives: leave it alone.
+    sub = os.path.join(sysdir, os.path.basename(sysdir.rstrip('/')) + ':1.0',
+                       'bInterfaceSubClass')
+    for _ in range(25):
+        if os.path.exists(sub):
+            break
+        time.sleep(0.02)
+    try:
+        with open(sub) as stream:
+            if stream.read().strip() != '47':
+                return
+    except OSError:
+        return
     if deadband_configuring():
         return
-    sysdir = sys.argv[1]
     with open(os.path.join(sysdir, 'busnum')) as stream:
         bus = int(stream.read())
     with open(os.path.join(sysdir, 'devnum')) as stream:
