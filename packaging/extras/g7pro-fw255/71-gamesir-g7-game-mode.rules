@@ -1,0 +1,6 @@
+# GameSir G7 Pro, firmware 2.55: send the pad to its game mode when it shows up
+# in its configuration identity (109b cable / 109c dongle) and Deadband is not
+# configuring it. Only useful together with 81-gamesir-no-xpad.rules.
+# The installed path below is the packages' one; adjust it if you copy the
+# script elsewhere.
+ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="3537", ATTR{idProduct}=="109b|109c", RUN+="/usr/lib/deadband/g7-game-mode $sys$devpath"

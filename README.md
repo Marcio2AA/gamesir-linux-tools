@@ -1,3 +1,5 @@
+> **Fork:** this copy carries fixes for the GameSir G7 Pro on firmware 2.55 (branch `g7pro-fw255`) and AppImage/.deb/.rpm/Arch packages — see [FORK.md](FORK.md) (pt-BR) and the [releases](https://github.com/Marcio2AA/gamesir-linux-tools/releases).
+
 <p align="center">
   <img src="docs/screenshots/banner.png" width="900" alt="Deadband — controllers and mice, configured on Linux">
 </p>

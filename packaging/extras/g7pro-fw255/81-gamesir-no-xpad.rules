@@ -1,0 +1,15 @@
+# Keep xpad off GameSir's Xbox (vendor-class) interfaces ONLY. 80-drivers.rules
+# queues `kmod load` for every interface with a MODALIAS; this file runs after
+# it and REPLACES (RUN=, not +=) that action for 3537's vendor-class
+# interfaces, so no module is loaded because of them. Other Xbox controllers
+# still load xpad. (Setting ENV{MODALIAS}="" is rejected by udev.)
+#
+# xpad's GIP start-up moves a G7 Pro on firmware 2.55 out of its configuration
+# identity 2 ms after it connects, so Deadband can never claim it while xpad
+# is bound. If xpad is already loaded (another Xbox pad), run `sudo rmmod xpad`
+# before configuring the G7.
+#
+# WARNING: other GameSir pads that rely on xpad to PLAY (e.g. a G7 SE in its
+# Xbox mode) lose their driver with this rule. Install 71-gamesir-g7-game-mode
+# together with it.
+ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_interface", ATTRS{idVendor}=="3537", ATTR{bInterfaceClass}=="ff", RUN="/bin/true"
