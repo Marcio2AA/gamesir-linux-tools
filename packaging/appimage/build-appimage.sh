@@ -219,6 +219,16 @@ ln -sf libkeyutils.so.1.10 "$LIB/libkeyutils.so.1"
 cp -L "$BUILD_DIR/conda/openssl/lib/libssl.so.3" "$LIB/"
 cp -L "$BUILD_DIR/conda/openssl/lib/libcrypto.so.3" "$LIB/"
 
+# Libraries the PySide6 wheel links but some hosts' AppImage runtimes lack
+# (NixOS appimage-run has no libzstd, so QtCore failed to import):
+# libzstd (QtCore) and libxcb-cursor (Qt's xcb platform plugin, X11/XWayland).
+# Same conda-forge old-glibc builds as above.
+echo "==> Bundling zstd/xcb-cursor"
+fetch_conda zstd "${ZSTD_VERSION:-1.5.7}"
+fetch_conda xcb-util-cursor "${XCB_CURSOR_VERSION:-0.1.6}"
+cp -L "$BUILD_DIR/conda/zstd/lib/libzstd.so.1" "$LIB/"
+cp -L "$BUILD_DIR/conda/xcb-util-cursor/lib/libxcb-cursor.so.0" "$LIB/"
+
 # libusb is loaded by ctypes.util.find_library('usb-1.0') for the G7 Pro
 # transport. The hidapi wheel already ships a copy; put it where sitecustomize
 # below can find it, without depending on the host having libusb installed.

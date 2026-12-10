@@ -511,12 +511,43 @@ def send_handshake(handle, interval=0.02, sleep=time.sleep):
         sleep(interval)
 
 
+# The Xbox GIP start-up the kernel's xpad driver sends to every 0x3537 GIP pad
+# (power on, LED on, authentication done; xpad.c xboxone_init_packets). With
+# xpad loaded, this is what moves a G7 Pro out of its configuration identity
+# into its game mode (1022 / 6700 / 6701, with the HID keyboard+mouse
+# interfaces keyboard binds need) -- and why Deadband could never hold a
+# configuration session on firmware 2.55 while xpad was bound. With xpad
+# blacklisted, Deadband sends the same thing itself when it lets go:
+#   * wired (109b): SET_INTERFACE on interface 1 makes it re-enumerate as 1022;
+#   * dongle (109c): the packets work when the pad (re)connects, so a pad that
+#     is already linked needs turning off and on (the udev helper then does it).
+GAME_MODE_INIT = (bytes.fromhex('05 20 00 01 00'), bytes.fromhex('0a 20 01 03 00 01 14'),
+                  bytes.fromhex('06 20 02 02 01 00'))
+
+
+def hand_to_games(handle):
+    """Send the xpad start-up and SET_INTERFACE(1, 0). Best effort, never raises."""
+    for packet in GAME_MODE_INIT:
+        try:
+            handle.write(packet)
+        except Exception:
+            return
+        time.sleep(0.005)
+    try:
+        handle.set_interface_alt(1, 0)
+    except Exception:
+        pass
+
+
 def open_device(bus: int, address: int, sysfs: str, candidate=None):
     """Open a configuration-ready wired controller or wireless dongle; `candidate`
-    is the id of an untested edition (is_candidate) to allow as well."""
+    is the id of an untested edition (is_candidate) to allow as well. Closing
+    the handle hands the pad to its game mode unless `before_close` is cleared."""
     pids = CONFIG_PIDS + ((candidate,) if candidate is not None else ())
-    return InterruptHandle.open(VID, pids, bus, address, sysfs,
-                                IFACE, EP_OUT, EP_IN)
+    handle = InterruptHandle.open(VID, pids, bus, address, sysfs,
+                                  IFACE, EP_OUT, EP_IN)
+    handle.before_close = lambda: hand_to_games(handle)
+    return handle
 
 
 def open_transition_device(bus: int, address: int, sysfs: str):

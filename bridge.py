@@ -3008,52 +3008,180 @@ class GamesirBridge(QObject):
             self._set_apply_status("Apply refused: the controller isn't answering "
                                    'the dongle. Turn it on, then Apply again.')
             return
+        if self._backup_busy or not self._pending:
+            return
+        # FIX (G7 Pro "Save does nothing"): this path used to clear the staged
+        # edits and fold them into the cache BEFORE writing, and when the very
+        # first write was refused (no claimed USB session -- typically the udev
+        # rule is missing so libusb can't open the device -- or the session
+        # changed) `written` stayed empty and _verify_applied() blanked the
+        # status. Result: the edits vanished, the editor showed them as saved,
+        # nothing reached the controller and no error was shown. Now we refuse
+        # up front with a reason, keep every edit that wasn't written, and say
+        # exactly what failed.
+        if (self._prof is profiles.G7_PRO
+                and (not state.get('config_claimed') or state.get('driving') is None
+                     or state.get('driving') != state.get('selected'))):
+            reason = state.get('config_status') or ''
+            if state.get('access') == 'no-access':
+                reason = ('no permission to open the controller over USB -- install '
+                          'the udev rule (70-gamesir.rules) and replug it')
+            self._set_apply_status('Apply refused: the controller has no active '
+                                   'configuration session'
+                                   + (f' ({reason})' if reason else '')
+                                   + '. Your edits are kept.')
+            return
         edit = state.get('edit_profile') or state.get('profile')
         default_bank = self._prof.profile_bank(edit)
         if default_bank is None:
+            self._set_apply_status('Apply refused: no profile selected to edit')
             return
-        changes = [(r.get('bank', default_bank), r['addr'], r['data'])
-                   for r in self._pending.values()]
-        for r in self._pending.values():
-            if r.get('kind') != 'motion':      # motion isn't in the config cache
-                self._fold(r['addr'], r['data'])
-        if self._m_dirty:                      # staged motion becomes the baseline
-            self._m_loaded = copy.deepcopy(self._m)
-            self._m_dirty = False
-        self._m_init = {}                      # any staged full block is being written
+        snapshot_pending = copy.deepcopy(self._pending)
+        snapshot_motion = copy.deepcopy(self._m) if self._m_dirty else None
+        jobs = [(key, r, r.get('bank', default_bank), r['addr'], list(r['data']))
+                for key, r in snapshot_pending.items()]
+        kb_keys = set()
+        if self._prof is profiles.G7_PRO:
+            # Keyboard/mouse binds on a G7 Pro (firmware 2.55, measured):
+            #  * wired (109b) REJECTS them (`3c 06 01`), then refuses everything;
+            #  * the dongle (109c) accepts ONE per session: after it the pad
+            #    refuses everything until the session is closed and a new one is
+            #    opened ~1.5 s later (no replug needed);
+            #  * a keyboard bind on the RUNNING profile makes the pad switch to
+            #    its HID game mode (6701) at once, ending configuration.
+            # So: dongle only, not the running profile, one bind per session.
+            gamepad = {c for _n, c in g7pro.GAMEPAD_TARGETS}
+            slots = {a: n for n, a in g7pro.REMAP_SLOTS}
+            kb = [(key, bank, slots[addr]) for key, _r, bank, addr, data in jobs
+                  if addr in slots and addr not in g7pro.TRIGGER_REMAPS
+                  and len(data) >= 2 and data[0] == 0x01 and data[1] not in gamepad]
+            if kb:
+                names = ', '.join(n for _k, _b, n in kb)
+                if state.get('wired'):
+                    self._set_apply_status(
+                        f'Apply refused: keyboard/mouse binds ({names}) can only be saved '
+                        'through the wireless dongle on this G7 Pro. Connect it by the '
+                        'dongle and Save again.')
+                    return
+                if any(bank == state.get('profile') for _k, bank, _n in kb):
+                    self._set_apply_status(
+                        f'Apply refused: keyboard/mouse binds ({names}) can\'t be saved on '
+                        'the profile the controller is running. Edit another profile, '
+                        'save, then switch the controller to it to play.')
+                    return
+                kb_keys = {k for k, _b, _n in kb}
+                # gamepad/other edits first, keyboard binds last
+                jobs.sort(key=lambda j: j[0] in kb_keys)
 
         style = self._prof.write_style     # capture: don't reframe if we switch
         gen = control.generation()         # pin to the live device session
+        prof = self._prof
+        self._backup_busy = True
+        self.backupBusyChanged.emit()
         self._set_apply_status('Applying…')
         def run():
             written = []
-            for bank, addr, data in changes:
-                # write_reg refuses once the handle is rebound, so a controller
-                # switch mid-Apply drops the remaining edits rather than writing
-                # them to the newly-selected unit.
-                if not control.write_reg(bank, addr, list(data), write_style=style, gen=gen):
-                    break
-                expected = list(data)
-                if (self._prof is profiles.G7_PRO and addr in g7pro.TRIGGER_REMAPS
-                        and expected[:2] == [0, 0]):
-                    expected = [0]
-                elif (self._prof is profiles.G7_PRO
-                      and addr in {a for _n, a in g7pro.REMAP_SLOTS}
-                      and expected[:2] == [0, 0]):
-                    expected = [0]
-                written.append((bank, addr, expected))
-                time.sleep(0.03)   # these controllers DROP back-to-back vendor
-                                   # commands (a multi-byte curve block right after
-                                   # another edit is the classic casualty); pace
-                                   # each write like the reset path already does
-            self._verify_applied(written, gen)
-            if self._prof is profiles.G7_PRO:
-                self._loaded_profile = None
-                if any(bank == 0x20 for bank, _addr, _data in written):
-                    self._g7_dock = None
+            failed_at = None
+            session = [gen]
+            kb_written = []
+            try:
+                if kb_keys:
+                    state['g7_kb_writing'] = True
+                for key, r, bank, addr, data in jobs:
+                    if key in kb_keys:
+                        if not kb_written:
+                            # check the ordinary edits while the pad still answers
+                            self._verify_applied(written, session[0])
+                        else:
+                            new = self._g7_new_session(session[0])
+                            if new is None:
+                                failed_at = addr
+                                break
+                            session[0] = new
+                    # write_reg refuses once the handle is rebound, so a controller
+                    # switch mid-Apply drops the remaining edits rather than writing
+                    # them to the newly-selected unit.
+                    if not control.write_reg(bank, addr, list(data), write_style=style,
+                                             gen=session[0]):
+                        failed_at = addr
+                        break
+                    # landed: it's the new baseline; drop it from the queue unless
+                    # the user re-staged the same field meanwhile
+                    if r.get('kind') != 'motion':      # motion isn't in the config cache
+                        self._fold(addr, data)
+                    if self._pending.get(key) == r:
+                        del self._pending[key]
+                    expected = list(data)
+                    if (prof is profiles.G7_PRO and addr in g7pro.TRIGGER_REMAPS
+                            and expected[:2] == [0, 0]):
+                        expected = [0]
+                    elif (prof is profiles.G7_PRO
+                          and addr in {a for _n, a in g7pro.REMAP_SLOTS}
+                          and expected[:2] == [0, 0]):
+                        expected = [0]
+                    if key in kb_keys:
+                        kb_written.append((bank, addr, expected))
+                    else:
+                        written.append((bank, addr, expected))
+                    time.sleep(0.03)   # these controllers DROP back-to-back vendor
+                                       # commands (a multi-byte curve block right after
+                                       # another edit is the classic casualty); pace
+                                       # each write like the reset path already does
+                if failed_at is None:
+                    if snapshot_motion is not None:    # staged motion is the baseline
+                        self._m_loaded = snapshot_motion
+                        self._m_dirty = self._m != snapshot_motion
+                    self._m_init = {}
+                if kb_written:
+                    # the pad refuses everything after a keyboard bind until a
+                    # fresh session; verify the keyboard binds there
+                    new = self._g7_new_session(session[0])
+                    if new is not None:
+                        session[0] = new
+                        self._verify_applied(written + kb_written, session[0])
+                    else:
+                        self._set_apply_status('⚠ Keys sent, but the controller did not '
+                                               'reconnect to confirm them')
+                    written = written + kb_written
+                else:
+                    self._verify_applied(written, session[0])
+                if failed_at is not None:
+                    left = len(jobs) - len(written)
+                    self._set_apply_status(
+                        f'⚠ Write failed at {self._addr_name(failed_at)}: '
+                        f'{len(written)}/{len(jobs)} written, {left} kept pending. '
+                        'Check that the controller is connected and claimed '
+                        '(Diagnostics), then Save again.')
+                if prof is profiles.G7_PRO:
+                    if not self._pending:
+                        self._loaded_profile = None   # re-read what the pad holds
+                    if any(bank == 0x20 for bank, _addr, _data in written):
+                        self._g7_dock = None
+            except Exception as e:
+                self._set_apply_status(f'Apply failed: {e}')
+            finally:
+                state['g7_kb_writing'] = False
+                self._backup_busy = False
+                self.backupBusyChanged.emit()
+                self.pendingChanged.emit()
         threading.Thread(target=run, daemon=True).start()
-        self._pending = {}
-        self.pendingChanged.emit()
+
+    def _g7_new_session(self, gen, timeout=10.0):
+        """Ask the reader to close and reopen the G7 session (the pad refuses
+        everything after a keyboard bind until then) and wait for the new one.
+        Returns the new session generation, or None."""
+        state['g7_restart'] = True
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            new = control.generation()
+            if (new != gen and state.get('config_claimed')
+                    and state.get('driving') is not None
+                    and state.get('driving') == state.get('selected')):
+                time.sleep(0.5)            # a few heartbeats before writing
+                return new if control.generation() == new else None
+            time.sleep(0.05)
+        state.pop('g7_restart', None)
+        return None
 
     def _apply_transactional(self):
         if self._backup_busy or not self._pending:
@@ -3276,6 +3404,10 @@ class GamesirBridge(QObject):
 
         if ok == total:
             self._set_apply_status('Applied ✓  %d/%d confirmed' % (ok, total))
+        elif ok == 0 and unknown == total and state.get('g7_rejecting'):
+            self._set_apply_status('⚠ The controller rejected this setting and stopped '
+                                   'answering. Unplug and replug it; the setting was '
+                                   'not saved')
         elif ok == 0 and unknown == total:
             self._set_apply_status('⚠ Could not confirm — no read-back '
                                    '(is the controller in Xbox mode?)')

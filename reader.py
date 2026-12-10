@@ -51,6 +51,7 @@ def release_controller():
     """Best-effort synchronous release used by the GUI shutdown hook."""
     global _active_usb_handle
     state['config_wanted'] = False
+    _drop_config_lock()
     handle = _active_usb_handle
     if handle is not None:
         try:
@@ -58,6 +59,46 @@ def release_controller():
         except Exception:
             pass
         _active_usb_handle = None
+
+
+# While Deadband wants a G7 configuration session it says so in this file, so a
+# system helper (see the NixOS udev service) that moves a freshly connected G7
+# Pro into its game mode leaves the pad alone. Holds our pid; removed when we
+# release to games or exit.
+_CONFIG_LOCK = os.path.join(os.environ.get('XDG_RUNTIME_DIR') or '/tmp',
+                            'deadband-g7-config.lock')
+
+
+def _sync_config_lock():
+    want = bool(state.get('config_wanted', True)) and not state.get('demo')
+    mine = str(os.getpid())
+    try:
+        try:
+            with open(_CONFIG_LOCK, encoding='ascii') as stream:
+                current = stream.read().strip()
+        except OSError:
+            current = None
+        if want and current != mine:
+            # missing, or left behind by a Deadband that was killed
+            with open(_CONFIG_LOCK, 'w', encoding='ascii') as stream:
+                stream.write(mine)
+        elif not want and current == mine:
+            os.unlink(_CONFIG_LOCK)
+    except OSError:
+        pass
+
+
+def _drop_config_lock():
+    try:
+        with open(_CONFIG_LOCK, encoding='ascii') as stream:
+            if stream.read().strip() == str(os.getpid()):
+                os.unlink(_CONFIG_LOCK)
+    except OSError:
+        pass
+
+
+import atexit as _atexit
+_atexit.register(_drop_config_lock)
 
 
 def _is_wired(prof, pid, bcd):
@@ -345,6 +386,7 @@ def read_controller():
     last_id = None      # id of the unit we last drove; used to blank the profile
                         # only when the driven UNIT changes (not on every reconnect)
     while True:
+        _sync_config_lock()
         # Demo mode: the bridge owns `state` (a synthetic controller) and there's
         # no hardware to read, so idle here instead of scanning/blanking it, and
         # answer the bridge's queued register reads with defaults.
@@ -456,8 +498,9 @@ def read_controller():
         if prof is profiles.G7_NATIVE:
             state['connected'] = True
             state['mode_ok'] = False
-            state['config_status'] = ('Hold SHARE + MENU (☰) for XInput mode '
-                                      '(resets the active profile\'s remaps)')
+            state['config_status'] = ('G7 Pro is in game mode. To configure it, turn the '
+                                      'controller off and on (dongle) or replug its cable '
+                                      'while Deadband is open')
             state['config_phase'] = 'failed'
             read_session_evdev(sel['id'], force_wrong_mode=True)
             state['connected'] = False
@@ -1012,13 +1055,48 @@ G7_STATUS_NO_PAD = ("The dongle is connected, but the controller isn't answering
                     'Turn the controller on.')
 
 
+def _g7_iface0_is_vendor(sysfs):
+    """True when the device's interface 0 is vendor class (0xff), as on every G7
+    configuration identity. Unknown (no sysfs, e.g. macOS) counts as True so
+    behaviour there is unchanged."""
+    if not sysfs:
+        return True
+    real = os.path.realpath(sysfs)
+    try:
+        path = os.path.join(real, f'{os.path.basename(real)}:1.0', 'bInterfaceClass')
+        with open(path, encoding='ascii') as stream:
+            return int(stream.read().strip(), 16) == 0xFF
+    except (OSError, ValueError):
+        return True
+
+
 def read_session_g7usb(ctrl):
     """Own a ready G7 vendor interface and multiplex config/live input."""
     global _active_usb_handle
     usbmeta = ctrl.get('usb') or {}
+    candidate = (ctrl['pid'] if g7pro.is_candidate(ctrl['pid'], ctrl.get('product'))
+                 else None)
+    if candidate is not None and not _g7_iface0_is_vendor(usbmeta.get('sysfs')):
+        # FIX: a G7 Pro in a plain-HID mode (e.g. 3537:6701, gamepad + keyboard +
+        # mouse) also names itself "GameSir-G7 Pro", so it used to be tried as an
+        # untested edition: claimed, 4 s of silence, released to games, retried --
+        # an endless claim/release loop that kicked the user out of the editor.
+        # Every configuration identity has a vendor-class (ff) interface 0; a HID
+        # one never answers, so don't claim it at all.
+        # This is the pad's GAME mode (it has the keyboard/mouse interfaces).
+        # Keep config_wanted (and so the lock the udev helper honours) so the
+        # next time it shows up in its configuration identity we claim it
+        # before the helper sends it back to game mode.
+        state['config_claimed'] = False
+        state['config_status'] = (
+            f'G7 Pro is in game mode ({g7pro.VID:04x}:{ctrl["pid"]:04x}). To configure it, '
+            'turn the controller off and on (dongle) or replug its cable while '
+            'Deadband is open')
+        state['config_phase'] = 'failed'
+        state['mode_ok'] = False
+        time.sleep(1.0)
+        return
     try:
-        candidate = (ctrl['pid'] if g7pro.is_candidate(ctrl['pid'], ctrl.get('product'))
-                     else None)
         handle = g7pro.open_device(usbmeta['bus'], usbmeta['address'],
                                    usbmeta['sysfs'], candidate=candidate)
     except Exception as exc:
@@ -1041,6 +1119,7 @@ def read_session_g7usb(ctrl):
                               G7_STATUS_CLAIMED)
     state['config_phase'] = 'claimed'
     state['g7_pad_absent'] = False
+    state['g7_rejecting'] = False
     on_dongle = g7pro.connection_kind(ctrl['pid']) is False
     state['access'] = 'ok'
     state['edit_profile'] = state.get('edit_profile') or state.get('profile') or 1
@@ -1052,6 +1131,7 @@ def read_session_g7usb(ctrl):
     standard_frames = 0
     telemetry_error = False
     session_error = False
+    restart = False
     last_input = session_started
     try:
         for _ in range(3):
@@ -1060,6 +1140,12 @@ def read_session_g7usb(ctrl):
         while state.get('config_wanted', True):
             if state.get('demo'):
                 break
+            if state.pop('g7_restart', False):
+                # After a keyboard/mouse bind the pad refuses everything until
+                # this session is closed and a new one opened ~1.5 s later.
+                restart = True
+                break
+            _sync_config_lock()
             now = time.time()
             control.pump_reads()
             if now - last_heartbeat >= 0.45:
@@ -1133,25 +1219,56 @@ def read_session_g7usb(ctrl):
                     fw = g7pro.firmware_from_payload(report[5:])
                     if fw:
                         state['firmware'] = fw
+                elif report[4] == 0x06 and len(report) > 5 and report[5] != 0:
+                    # FIX: `3c 06 <nonzero>` is the pad refusing a request. After
+                    # a refused write it answers EVERY request this way until it
+                    # is replugged; the read pump used to resend forever (4/s).
+                    # Drop the queue once and tell the user how to recover.
+                    if not state.get('g7_rejecting') and not state.get('g7_kb_writing'):
+                        state['g7_rejecting'] = True
+                        control.drop_pending_reads()
+                        state['config_status'] = (
+                            'The controller rejected a setting and stopped answering. '
+                            'Unplug and replug it, then Save again')
+                        state['config_phase'] = 'claimed'    # still claimed
+                elif report[4] == 0x06 and len(report) > 5 and state.get('g7_rejecting'):
+                    state['g7_rejecting'] = False
+                    state['config_status'] = G7_STATUS_CLAIMED
+                    state['config_phase'] = 'claimed'
     except Exception as exc:
         session_error = True
-        state['config_wanted'] = False
+        if getattr(exc, 'errno', None) != errno.ENODEV:
+            state['config_wanted'] = False
+        # ENODEV: the pad re-enumerated (turned off/on, switched mode, unplugged).
+        # Keep wanting configuration so the next configuration identity is
+        # claimed again instead of being sent to game mode by the udev helper.
         state['config_status'] = 'USB session ended: ' + str(exc)
         state['config_phase'] = 'failed'
     finally:
         control.clear_device()
+        if restart or state.get('config_wanted', True):
+            # reconnecting (restart, unplug, controller switch): don't push the
+            # pad into game mode under ourselves
+            handle.before_close = None
         try:
             handle.close()
         except Exception:
             pass
         if _active_usb_handle is handle:
             _active_usb_handle = None
-        state['driving'] = None
+        if not restart:              # same unit reconnecting: keep the editor's caches
+            state['driving'] = None
         state['config_claimed'] = False
         state['g7_pad_absent'] = False
         state.update(gyro=None, accel=None, imu_time=0.0)
-        if not state.get('config_wanted') and not telemetry_error and not session_error:
-            state['config_status'] = 'Released to games'
+        if restart:
+            state['config_status'] = 'Reconnecting configuration…'
+            state['config_phase'] = 'claiming'
+            time.sleep(1.6)
+        elif not state.get('config_wanted') and not telemetry_error and not session_error:
+            _sync_config_lock()
+            state['config_status'] = ('Released to games · turn the controller off and on '
+                                      'to use it in games' if on_dongle else 'Released to games')
             state['config_phase'] = 'released'
 
 
